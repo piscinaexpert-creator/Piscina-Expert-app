@@ -1,0 +1,850 @@
+/**
+ * ============================================================
+ * SISTEMA AUTOMATIZADO DE FACTURACIÓN — PISCINA EXPERT
+ * Google Apps Script completo
+ * ============================================================
+ * 
+ * INSTRUCCIONES DE INSTALACIÓN:
+ * 1. Abra el archivo en Google Sheets (Archivo → Importar el XLSX).
+ * 2. Extensiones → Apps Script
+ * 3. Elimine el código por defecto.
+ * 4. Pegue TODO este archivo.
+ * 5. Guarde (Ctrl+S) y autorice los permisos.
+ * 6. Recargue la hoja de cálculo. Aparecerá el menú "Piscina Expert".
+ * ============================================================
+ */
+
+// Nombres de hojas
+const SHEET_CONFIG = 'CONFIGURACIÓN';
+const SHEET_CLIENTES = 'CLIENTES';
+const SHEET_FACTURA = 'FACTURA';
+const SHEET_HISTORIAL = 'HISTORIAL';
+
+/**
+ * Crea el menú personalizado al abrir el documento.
+ * Versión optimizada exclusivamente para Generación de Facturas Pendientes y Envío.
+ */
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('Piscina Expert')
+    .addItem('1. Nueva factura', 'nuevaFactura')
+    .addItem('2. Guardar en historial', 'guardarFactura')
+    .addSeparator()
+    .addItem('3. Exportar a PDF', 'exportarPDF')
+    .addItem('4. Enviar por WhatsApp (PDF)', 'exportarImagen')
+    .addSeparator()
+    .addItem('5. Ir a hoja FACTURA', 'irAFactura')
+    .addSeparator()
+    .addItem('🔍 Probar Alertas de Calendario Ahora', 'verificarFacturasYCrearEvento')
+    .addToUi();
+}
+
+
+
+/**
+ * Limpia la hoja FACTURA y prepara una nueva.
+ * NO incrementa el número hasta que se guarde.
+ */
+function nuevaFactura() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName(SHEET_FACTURA);
+  const ui = SpreadsheetApp.getUi();
+
+  const confirm = ui.alert(
+    'Nueva factura',
+    '¿Desea limpiar la hoja FACTURA para crear una nueva?\nLos datos no guardados se perderán.',
+    ui.ButtonSet.YES_NO
+  );
+  if (confirm !== ui.Button.YES) return;
+
+  // Limpiar selector y campos editables
+  fac.getRange('F8').clearContent();          // Cliente
+  fac.getRange('F4').setValue(new Date());    // Fecha emisión = hoy
+  fac.getRange('F5').clearContent();          // Vencimiento
+  fac.getRange('C15').clearContent();         // Período
+  fac.getRange('E16').setValue(1);            // Cantidad
+  fac.getRange('F21').setValue(0);            // Descuento
+  fac.getRange('J15').setValue(0);            // Pagado
+  fac.getRange('B24').clearContent();         // Notas
+  fac.getRange('J10').clearContent();         // Fecha envío
+  fac.getRange('J11').clearContent();         // Inicio período
+  fac.getRange('J12').clearContent();         // Fin período
+
+  // El número de factura se calcula dinámicamente desde CONFIGURACIÓN
+  ui.alert('Listo', 'Hoja FACTURA limpia. Seleccione un cliente en la celda F8 (amarilla).', ui.ButtonSet.OK);
+}
+
+/**
+ * Calcula fechas de envío, vencimiento y período según el cliente seleccionado.
+ * Maneja correctamente meses de 28, 29, 30 y 31 días.
+ */
+function calcularFechas() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName(SHEET_FACTURA);
+  const cfg = ss.getSheetByName(SHEET_CONFIG);
+  const cli = ss.getSheetByName(SHEET_CLIENTES);
+  const ui = SpreadsheetApp.getUi();
+
+  const nombreCliente = fac.getRange('F8').getValue();
+  if (!nombreCliente) {
+    ui.alert('Error', 'Seleccione primero un cliente en la celda F8.', ui.ButtonSet.OK);
+    return;
+  }
+
+  // Buscar fila del cliente
+  const data = cli.getDataRange().getValues();
+  let fila = -1;
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][1] === nombreCliente) { // Columna B = Nombre
+      fila = i;
+      break;
+    }
+  }
+  if (fila === -1) {
+    ui.alert('Error', 'Cliente no encontrado en la hoja CLIENTES.', ui.ButtonSet.OK);
+    return;
+  }
+
+  const frecuencia = data[fila][8];      // Col I
+  const diaPago1 = Number(data[fila][9]); // Col J
+  const diaPago2 = data[fila][10] ? Number(data[fila][10]) : null; // Col K
+  const diasAnticipacion = Number(cfg.getRange('C19').getValue()) || 1;
+
+  const hoy = new Date();
+  hoy.setHours(0, 0, 0, 0);
+
+  // Determinar el próximo día de pago
+  let fechaPago = calcularProximoDiaPago(hoy, frecuencia, diaPago1, diaPago2);
+
+  // Fecha de envío = fecha de pago - días de anticipación
+  let fechaEnvio = new Date(fechaPago);
+  fechaEnvio.setDate(fechaEnvio.getDate() - diasAnticipacion);
+
+  // Fecha de vencimiento = fecha de pago (o un poco después si se desea; aquí = día de pago)
+  let fechaVencimiento = new Date(fechaPago);
+
+  // Calcular período facturado
+  let inicioPeriodo, finPeriodo;
+  if (frecuencia === 'Mensual') {
+    // Período = mes completo anterior al día de pago, o el mes que corresponde
+    // Convención: se factura el período que termina el día de pago
+    finPeriodo = new Date(fechaPago);
+    finPeriodo.setDate(finPeriodo.getDate() - 1); // día anterior al pago
+    inicioPeriodo = new Date(finPeriodo);
+    inicioPeriodo.setDate(1); // primer día del mes del fin
+    // Si el día de pago es 1, el período es el mes anterior completo
+    if (fechaPago.getDate() === 1) {
+      finPeriodo = new Date(fechaPago);
+      finPeriodo.setDate(0); // último día del mes anterior
+      inicioPeriodo = new Date(finPeriodo.getFullYear(), finPeriodo.getMonth(), 1);
+    }
+  } else if (frecuencia === 'Quincenal') {
+    // Determinar si es el primer o segundo pago del mes
+    const esPrimeraQuincena = (fechaPago.getDate() === diaPago1);
+    if (esPrimeraQuincena) {
+      // Período: del 1 al díaPago1-1 (o del díaPago2 anterior +1)
+      inicioPeriodo = new Date(fechaPago.getFullYear(), fechaPago.getMonth(), 1);
+      finPeriodo = new Date(fechaPago);
+      finPeriodo.setDate(finPeriodo.getDate() - 1);
+    } else {
+      // Segunda quincena
+      inicioPeriodo = new Date(fechaPago.getFullYear(), fechaPago.getMonth(), diaPago1);
+      finPeriodo = new Date(fechaPago);
+      finPeriodo.setDate(finPeriodo.getDate() - 1);
+      // Si cruza mes, ajustar
+      if (finPeriodo < inicioPeriodo) {
+        inicioPeriodo = new Date(fechaPago.getFullYear(), fechaPago.getMonth() - 1, diaPago1);
+      }
+    }
+  } else {
+    // Por defecto mensual
+    finPeriodo = new Date(fechaPago);
+    finPeriodo.setDate(finPeriodo.getDate() - 1);
+    inicioPeriodo = new Date(finPeriodo.getFullYear(), finPeriodo.getMonth(), 1);
+  }
+
+  // Escribir resultados
+  fac.getRange('F4').setValue(hoy);                 // Emisión = hoy (editable)
+  fac.getRange('F5').setValue(fechaVencimiento);     // Vencimiento
+  fac.getRange('J10').setValue(fechaEnvio);          // Envío sugerido
+  fac.getRange('J11').setValue(inicioPeriodo);
+  fac.getRange('J12').setValue(finPeriodo);
+
+  // Formato de período legible
+  const periodoTexto = 'Del ' + formatearFecha(inicioPeriodo) + ' al ' + formatearFecha(finPeriodo);
+  fac.getRange('C15').setValue(periodoTexto);
+
+  // Formato de fechas
+  const rangosFecha = ['F4', 'F5', 'J10', 'J11', 'J12'];
+  rangosFecha.forEach(r => fac.getRange(r).setNumberFormat('dd/mm/yyyy'));
+
+  ui.alert(
+    'Fechas calculadas',
+    'Fecha de envío sugerida: ' + formatearFecha(fechaEnvio) + '\n' +
+    'Fecha de vencimiento: ' + formatearFecha(fechaVencimiento) + '\n' +
+    'Período: ' + periodoTexto + '\n\n' +
+    'Puede ajustar manualmente las celdas amarillas si es necesario.',
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * Calcula el próximo día de pago a partir de hoy.
+ * Maneja correctamente el final de mes (28/29/30/31).
+ */
+function calcularProximoDiaPago(hoy, frecuencia, dia1, dia2) {
+  const y = hoy.getFullYear();
+  const m = hoy.getMonth(); // 0-11
+  const d = hoy.getDate();
+
+  function diaSeguro(year, month, diaDeseado) {
+    // month es 0-11. Crea fecha del día deseado o el último día del mes si no existe.
+    const ultimoDia = new Date(year, month + 1, 0).getDate();
+    const dia = Math.min(diaDeseado, ultimoDia);
+    return new Date(year, month, dia);
+  }
+
+  if (frecuencia === 'Mensual') {
+    let candidato = diaSeguro(y, m, dia1);
+    if (candidato <= hoy) {
+      // Siguiente mes
+      candidato = diaSeguro(y, m + 1, dia1);
+    }
+    return candidato;
+  }
+
+  if (frecuencia === 'Quincenal') {
+    // Probar día1 de este mes
+    let c1 = diaSeguro(y, m, dia1);
+    let c2 = dia2 ? diaSeguro(y, m, dia2) : null;
+
+    if (c1 > hoy) return c1;
+    if (c2 && c2 > hoy) return c2;
+
+    // Siguiente mes, día1
+    return diaSeguro(y, m + 1, dia1);
+  }
+
+  // Fallback
+  return diaSeguro(y, m, dia1);
+}
+
+function formatearFecha(fecha) {
+  if (!fecha) return '';
+  const d = fecha.getDate().toString().padStart(2, '0');
+  const m = (fecha.getMonth() + 1).toString().padStart(2, '0');
+  const y = fecha.getFullYear();
+  return d + '/' + m + '/' + y;
+}
+
+/**
+ * Guarda la factura actual en el HISTORIAL como valores permanentes
+ * e incrementa el contador de numeración.
+ * Protegido contra ejecuciones duplicadas del mismo número.
+ */
+function guardarFactura() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName(SHEET_FACTURA);
+  const his = ss.getSheetByName(SHEET_HISTORIAL);
+  const cfg = ss.getSheetByName(SHEET_CONFIG);
+  const ui = SpreadsheetApp.getUi();
+
+  const nombreCliente = fac.getRange('F8').getValue();
+  if (!nombreCliente) {
+    ui.alert('Error', 'Seleccione un cliente antes de guardar.', ui.ButtonSet.OK);
+    return;
+  }
+
+  const numFactura = fac.getRange('F3').getValue();
+  if (!numFactura) {
+    ui.alert('Error', 'No se pudo obtener el número de factura.', ui.ButtonSet.OK);
+    return;
+  }
+
+  // Verificar que no exista ya
+  const historialData = his.getRange('A4:A500').getValues();
+  for (let i = 0; i < historialData.length; i++) {
+    if (historialData[i][0] === numFactura) {
+      ui.alert('Duplicado', 'La factura ' + numFactura + ' ya existe en el historial. No se puede guardar de nuevo.', ui.ButtonSet.OK);
+      return;
+    }
+  }
+
+  const confirm = ui.alert(
+    'Guardar factura',
+    '¿Confirma guardar la factura ' + numFactura + ' de "' + nombreCliente + '" en el historial?\nEsta acción no se puede deshacer fácilmente.',
+    ui.ButtonSet.YES_NO
+  );
+  if (confirm !== ui.Button.YES) return;
+
+  // Recoger datos
+  const idCliente = fac.getRange('J3').getValue();
+  const fechaEmision = fac.getRange('F4').getValue();
+  const fechaEnvio = fac.getRange('J10').getValue() || fechaEmision;
+  const periodo = fac.getRange('C15').getValue();
+  const fechaVenc = fac.getRange('F5').getValue();
+  const total = fac.getRange('F21').getValue() || 0;
+  const pagado = fac.getRange('J15').getValue() || 0;
+  const saldo = fac.getRange('J16').getValue() || 0;
+  const estado = fac.getRange('J18').getValue() || 'PENDIENTE';
+
+  // Encontrar la siguiente fila vacía en historial (a partir de fila 4)
+  let filaDestino = 4;
+  const colA = his.getRange('A4:A1000').getValues();
+  for (let i = 0; i < colA.length; i++) {
+    if (colA[i][0] === '' || colA[i][0] === null) {
+      filaDestino = 4 + i;
+      break;
+    }
+    filaDestino = 4 + i + 1;
+  }
+
+  // Si la primera fila tiene el placeholder, sobrescribirla
+  if (his.getRange('A4').getValue().toString().indexOf('aparecerán aquí') >= 0) {
+    filaDestino = 4;
+  }
+
+  // Escribir valores estáticos
+  his.getRange(filaDestino, 1).setValue(numFactura);
+  his.getRange(filaDestino, 2).setValue(idCliente);
+  his.getRange(filaDestino, 3).setValue(nombreCliente);
+  his.getRange(filaDestino, 4).setValue(fechaEmision);
+  his.getRange(filaDestino, 5).setValue(fechaEnvio);
+  his.getRange(filaDestino, 6).setValue(periodo);
+  his.getRange(filaDestino, 7).setValue(fechaVenc);
+  his.getRange(filaDestino, 8).setValue(total);
+  his.getRange(filaDestino, 9).setValue(pagado);
+  his.getRange(filaDestino, 10).setValue(saldo);
+  his.getRange(filaDestino, 11).setValue(estado);
+  his.getRange(filaDestino, 12).setValue(''); // Último método
+  his.getRange(filaDestino, 13).setValue(''); // Última fecha pago
+
+  // Formatos
+  his.getRange(filaDestino, 4).setNumberFormat('dd/mm/yyyy');
+  his.getRange(filaDestino, 5).setNumberFormat('dd/mm/yyyy');
+  his.getRange(filaDestino, 7).setNumberFormat('dd/mm/yyyy');
+  his.getRange(filaDestino, 8).setNumberFormat('#,##0.00');
+  his.getRange(filaDestino, 9).setNumberFormat('#,##0.00');
+  his.getRange(filaDestino, 10).setNumberFormat('#,##0.00');
+
+  // Incrementar el próximo número
+  const proximo = Number(cfg.getRange('C22').getValue()) || 1;
+  cfg.getRange('C22').setValue(proximo + 1);
+
+  // Actualizar año si cambió
+  const anioActual = new Date().getFullYear();
+  cfg.getRange('C21').setValue(anioActual);
+
+  ui.alert('Guardado', 'Factura ' + numFactura + ' guardada correctamente en el historial.\nPróximo número: ' + (proximo + 1), ui.ButtonSet.OK);
+}
+
+/**
+ * Registra un pago/abono asociado a una factura.
+ * Actualiza el total pagado y el saldo en el historial.
+ */
+function registrarPago() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const his = ss.getSheetByName(SHEET_HISTORIAL);
+  const ui = SpreadsheetApp.getUi();
+
+  // Pedir número de factura
+  const respFactura = ui.prompt(
+    'Registrar pago',
+    'Ingrese el número de factura (ej: PE-2026-001):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (respFactura.getSelectedButton() !== ui.Button.OK) return;
+  const numFactura = respFactura.getResponseText().trim();
+  if (!numFactura) {
+    ui.alert('Error', 'Debe indicar un número de factura.', ui.ButtonSet.OK);
+    return;
+  }
+
+  // Buscar la factura
+  const data = his.getRange('A4:M500').getValues();
+  let filaFactura = -1;
+  let nombreCliente = '';
+  let totalFactura = 0;
+  let totalPagadoActual = 0;
+
+  for (let i = 0; i < data.length; i++) {
+    if (data[i][0] === numFactura) {
+      filaFactura = 4 + i;
+      nombreCliente = data[i][2];
+      totalFactura = Number(data[i][7]) || 0;
+      totalPagadoActual = Number(data[i][8]) || 0;
+      break;
+    }
+  }
+  if (filaFactura === -1) {
+    ui.alert('Error', 'No se encontró la factura ' + numFactura + ' en el historial.', ui.ButtonSet.OK);
+    return;
+  }
+
+  // Importe
+  const respImporte = ui.prompt('Importe del pago', 'Importe recibido (solo número):', ui.ButtonSet.OK_CANCEL);
+  if (respImporte.getSelectedButton() !== ui.Button.OK) return;
+  const importe = parseFloat(respImporte.getResponseText().replace(',', '.'));
+  if (isNaN(importe) || importe <= 0) {
+    ui.alert('Error', 'Importe inválido.', ui.ButtonSet.OK);
+    return;
+  }
+
+  // Método
+  const respMetodo = ui.prompt(
+    'Método de pago',
+    'Escriba el método: Transferencia / Depósito / Efectivo / Cheque',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (respMetodo.getSelectedButton() !== ui.Button.OK) return;
+  const metodo = respMetodo.getResponseText().trim() || 'Transferencia';
+
+  // Referencia
+  const respRef = ui.prompt('Referencia', 'Referencia bancaria o nº de cheque (opcional):', ui.ButtonSet.OK_CANCEL);
+  const referencia = respRef.getSelectedButton() === ui.Button.OK ? respRef.getResponseText().trim() : '';
+
+  // Observaciones
+  const respObs = ui.prompt('Observaciones', 'Observaciones del pago (opcional):', ui.ButtonSet.OK_CANCEL);
+  const observaciones = respObs.getSelectedButton() === ui.Button.OK ? respObs.getResponseText().trim() : '';
+
+  // Fecha de pago = hoy
+  const fechaPago = new Date();
+
+  // Encontrar siguiente fila en tabla de pagos (a partir de fila 21)
+  let filaPago = 21;
+  const colPagos = his.getRange('A21:A1000').getValues();
+  for (let i = 0; i < colPagos.length; i++) {
+    if (colPagos[i][0] === '' || colPagos[i][0] === null || String(colPagos[i][0]).indexOf('aparecerán') >= 0) {
+      filaPago = 21 + i;
+      break;
+    }
+    filaPago = 21 + i + 1;
+  }
+
+  // ID de movimiento
+  const idMov = 'MOV-' + Utilities.formatDate(fechaPago, Session.getScriptTimeZone(), 'yyyyMMdd') + '-' + (filaPago - 20);
+
+  // Escribir movimiento
+  his.getRange(filaPago, 1).setValue(idMov);
+  his.getRange(filaPago, 2).setValue(numFactura);
+  his.getRange(filaPago, 3).setValue(nombreCliente);
+  his.getRange(filaPago, 4).setValue(fechaPago);
+  his.getRange(filaPago, 5).setValue(importe);
+  his.getRange(filaPago, 6).setValue(metodo);
+  his.getRange(filaPago, 7).setValue(referencia);
+  his.getRange(filaPago, 8).setValue(observaciones);
+
+  his.getRange(filaPago, 4).setNumberFormat('dd/mm/yyyy');
+  his.getRange(filaPago, 5).setNumberFormat('#,##0.00');
+
+  // Actualizar totales de la factura
+  const nuevoPagado = totalPagadoActual + importe;
+  const nuevoSaldo = Math.max(0, totalFactura - nuevoPagado);
+  let nuevoEstado = 'PENDIENTE';
+  if (nuevoSaldo <= 0) {
+    nuevoEstado = 'PAGADA';
+  } else if (nuevoPagado > 0) {
+    nuevoEstado = 'PARCIALMENTE PAGADA';
+  }
+  // Verificar vencimiento
+  const fechaVenc = his.getRange(filaFactura, 7).getValue();
+  if (nuevoSaldo > 0 && fechaVenc && new Date(fechaVenc) < new Date()) {
+    nuevoEstado = 'VENCIDA';
+  }
+
+  his.getRange(filaFactura, 9).setValue(nuevoPagado);   // Total pagado
+  his.getRange(filaFactura, 10).setValue(nuevoSaldo);   // Saldo
+  his.getRange(filaFactura, 11).setValue(nuevoEstado);  // Estado
+  his.getRange(filaFactura, 12).setValue(metodo);       // Último método
+  his.getRange(filaFactura, 13).setValue(fechaPago);    // Última fecha pago
+  his.getRange(filaFactura, 13).setNumberFormat('dd/mm/yyyy');
+
+  // Si la factura está abierta en FACTURA, actualizar también el campo pagado
+  const fac = ss.getSheetByName(SHEET_FACTURA);
+  if (fac.getRange('F3').getValue() === numFactura) {
+    fac.getRange('J15').setValue(nuevoPagado);
+  }
+
+  ui.alert(
+    'Pago registrado',
+    'Se registró un abono de RD$ ' + importe.toFixed(2) + ' a la factura ' + numFactura + '.\n' +
+    'Total pagado: RD$ ' + nuevoPagado.toFixed(2) + '\n' +
+    'Saldo pendiente: RD$ ' + nuevoSaldo.toFixed(2) + '\n' +
+    'Estado: ' + nuevoEstado,
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * Recorre el historial y actualiza el estado a VENCIDA cuando corresponda.
+ */
+function actualizarEstados() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const his = ss.getSheetByName(SHEET_HISTORIAL);
+  const ui = SpreadsheetApp.getUi();
+  const hoy = new Date();
+  hoy.setHours(0, 0, 0, 0);
+
+  const data = his.getRange('A4:M500').getValues();
+  let contador = 0;
+
+  for (let i = 0; i < data.length; i++) {
+    if (!data[i][0] || String(data[i][0]).indexOf('aparecerán') >= 0) continue;
+
+    const saldo = Number(data[i][9]) || 0;
+    const fechaVenc = data[i][6];
+    const estadoActual = data[i][10];
+
+    if (saldo > 0 && fechaVenc && new Date(fechaVenc) < hoy && estadoActual !== 'VENCIDA' && estadoActual !== 'PAGADA') {
+      his.getRange(4 + i, 11).setValue('VENCIDA');
+      contador++;
+    }
+  }
+
+  ui.alert('Actualización', 'Se actualizaron ' + contador + ' factura(s) a estado VENCIDA.', ui.ButtonSet.OK);
+}
+
+/**
+ * Exporta la zona de la factura (B2:G38) a PDF.
+ */
+function exportarPDF() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName(SHEET_FACTURA);
+  const ui = SpreadsheetApp.getUi();
+
+  const numFactura = fac.getRange('F3').getValue() || 'FACTURA';
+  const nombreCliente = fac.getRange('E9').getValue() || 'Cliente';
+
+  // Crear una copia temporal limpia solo con el área de impresión
+  // Usamos la URL de exportación de Google Sheets
+  const spreadsheetId = ss.getId();
+  const sheetId = fac.getSheetId();
+
+  // Rango a exportar (filas 1-40, columnas B-G → indices 1-6)
+const url = 'https://docs.google.com/spreadsheets/d/' + ss.getId() +
+  '/export?format=pdf' +
+  '&gid=' + sheetId +
+  '&range=B2:F27' +
+  '&portrait=true' +
+  '&size=A4' +
+  '&fitw=true' +
+  '&sheetnames=false' +
+  '&printtitle=false' +
+  '&pagenumbers=false' +
+  '&gridlines=false' +
+  '&fzr=false' +
+  '&top_margin=0.5' +
+  '&bottom_margin=0.5' +
+  '&left_margin=0.65' +
+  '&right_margin=0.65';
+
+  const token = ScriptApp.getOAuthToken();
+  const response = UrlFetchApp.fetch(url, {
+    headers: { 'Authorization': 'Bearer ' + token }
+  });
+
+  const blob = response.getBlob().setName('Factura_' + numFactura + '_' + nombreCliente.replace(/[^a-zA-Z0-9]/g, '_') + '.pdf');
+
+  // Guardar en Drive (raíz o carpeta del spreadsheet)
+  const file = DriveApp.createFile(blob);
+
+  ui.alert(
+    'PDF generado',
+    'Se creó el archivo:\n' + file.getName() + '\n\n' +
+    'Puede descargarlo desde Google Drive:\n' + file.getUrl() + '\n\n' +
+    'También puede compartirlo o enviarlo por WhatsApp desde Drive.',
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * Navega a la hoja FACTURA.
+ */
+function irAFactura() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss.setActiveSheet(ss.getSheetByName(SHEET_FACTURA));
+}
+
+/**
+ * Función auxiliar de validación (puede usarse en triggers).
+ */
+function validarDatosCliente(nombre) {
+  if (!nombre || nombre.toString().trim() === '') return false;
+  return true;
+}
+
+/**
+ * Genera un PDF limpio de la factura y muestra botones
+ * de Descargar + Abrir WhatsApp
+ */
+function exportarImagen() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName('FACTURA');
+  const ui = SpreadsheetApp.getUi();
+
+  const numFactura = fac.getRange('F3').getDisplayValue() || 'FACTURA';
+  const nombreCliente = fac.getRange('E9').getDisplayValue() || 'Cliente';
+  const nombreLimpio = nombreCliente.toString().replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ ]/g, '').substring(0, 30);
+
+  // === Carpeta organizada por mes ===
+  const ahora = new Date();
+  const anioMes = Utilities.formatDate(ahora, Session.getScriptTimeZone(), 'yyyy-MM');
+  const nombreCarpetaRaiz = 'Facturas Piscina Expert';
+
+  let carpetaRaiz;
+  const carpetasRaiz = DriveApp.getFoldersByName(nombreCarpetaRaiz);
+  carpetaRaiz = carpetasRaiz.hasNext() ? carpetasRaiz.next() : DriveApp.createFolder(nombreCarpetaRaiz);
+
+  let carpetaMes;
+  const carpetasMes = carpetaRaiz.getFoldersByName(anioMes);
+  carpetaMes = carpetasMes.hasNext() ? carpetasMes.next() : carpetaRaiz.createFolder(anioMes);
+
+  // === Exportar la zona de la factura como PDF ===
+  // Ajusta el rango si es necesario (ejemplo: B2:F30)
+  const rango = 'B2:F28';
+  const sheetId = fac.getSheetId();
+  const url = 'https://docs.google.com/spreadsheets/d/' + ss.getId() +
+    '/export?format=pdf' +
+    '&gid=' + sheetId +
+    '&range=' + rango +
+    '&portrait=true' +
+    '&size=A4' +
+    '&fitw=true' +
+    '&sheetnames=false' +
+    '&printtitle=false' +
+    '&pagenumbers=false' +
+    '&gridlines=false' +
+    '&fzr=false' +
+    '&top_margin=0.4' +
+    '&bottom_margin=0.4' +
+    '&left_margin=0.5' +
+    '&right_margin=0.5';
+
+  const token = ScriptApp.getOAuthToken();
+  const respuesta = UrlFetchApp.fetch(url, {
+    headers: { 'Authorization': 'Bearer ' + token },
+    muteHttpExceptions: true
+  });
+
+  if (respuesta.getResponseCode() !== 200) {
+    ui.alert('Error', 'No se pudo generar el archivo. Código: ' + respuesta.getResponseCode(), ui.ButtonSet.OK);
+    return;
+  }
+
+  const blob = respuesta.getBlob().setName('Factura_' + numFactura + '_' + nombreLimpio + '.pdf');
+  const archivo = carpetaMes.createFile(blob);
+
+  // === Ventana con botones ===
+  const html = `
+    <div style="font-family:Arial,sans-serif; padding:18px; text-align:center;">
+      <h3 style="color:#1F4E79; margin-top:0;">Factura lista</h3>
+      <p style="font-size:14px; margin-bottom:18px;">${archivo.getName()}</p>
+      
+      <a href="${archivo.getDownloadUrl()}" target="_blank"
+         style="display:inline-block; margin:10px 6px; padding:14px 24px; 
+                background:#1F4E79; color:white; text-decoration:none; 
+                border-radius:8px; font-weight:bold; font-size:15px;">
+        Descargar archivo
+      </a>
+      
+      <br>
+      
+      <a href="https://wa.me/?text=${encodeURIComponent('Hola, te envío la factura de mantenimiento. ¡Gracias!')}" 
+         target="_blank"
+         style="display:inline-block; margin:10px 6px; padding:14px 24px; 
+                background:#25D366; color:white; text-decoration:none; 
+                border-radius:8px; font-weight:bold; font-size:15px;">
+        Abrir WhatsApp
+      </a>
+      
+      <p style="font-size:12px; color:#666; margin-top:22px; line-height:1.5;">
+        1. Toca <b>Descargar archivo</b><br>
+        2. Toca <b>Abrir WhatsApp</b><br>
+        3. Adjunta el archivo y envía
+      </p>
+    </div>
+  `;
+
+  const htmlOutput = HtmlService.createHtmlOutput(html)
+    .setWidth(380)
+    .setHeight(340);
+
+  ui.showModalDialog(htmlOutput, 'Enviar factura');
+}
+
+function calcularPeriodoActual() {
+  calcularPeriodo(0);
+}
+
+function calcularPeriodoAnterior() {
+  calcularPeriodo(-1);
+}
+
+function calcularPeriodoSiguiente() {
+  calcularPeriodo(1);
+}
+
+/**
+ * Calcula el período según el cliente y un desplazamiento
+ * offset = 0 → período actual
+ * offset = -1 → período anterior
+ * offset = 1 → período siguiente
+ */
+function calcularPeriodo(offset) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fac = ss.getSheetByName('FACTURA');
+  const cli = ss.getSheetByName('CLIENTES');
+  const ui = SpreadsheetApp.getUi();
+
+  const valorF8 = fac.getRange('F8').getValue();
+  if (!valorF8) {
+    ui.alert('Selecciona primero un cliente en F8');
+    return;
+  }
+
+  // Extraer ID
+  const idCliente = valorF8.toString().split(' - ')[0].trim();
+
+  // Buscar el cliente
+  const data = cli.getDataRange().getValues();
+  let fila = -1;
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0] == idCliente) {
+      fila = i;
+      break;
+    }
+  }
+  if (fila === -1) {
+    ui.alert('Cliente no encontrado');
+    return;
+  }
+
+  const frecuencia = data[fila][8];      // Columna I (índice 8)
+  const diaPago1 = Number(data[fila][9]); // Columna J
+  const diaPago2 = data[fila][10] ? Number(data[fila][10]) : null; // Columna K
+
+  const hoy = new Date();
+  let fechaReferencia = new Date(hoy);
+
+  // Aplicar offset de meses o quincenas
+  if (frecuencia === 'Mensual') {
+    fechaReferencia.setMonth(fechaReferencia.getMonth() + offset);
+  } else {
+    // Quincenal: cada offset mueve 15 días aproximadamente
+    fechaReferencia.setDate(fechaReferencia.getDate() + (offset * 15));
+  }
+
+  let inicio, fin, textoPeriodo;
+
+  if (frecuencia === 'Mensual') {
+    // Período = mes completo de la fecha de referencia
+    inicio = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth(), 1);
+    fin = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth() + 1, 0);
+
+    const meses = ['Enero','Febrero','Marzo','Abril','Mayo','Junio',
+                   'Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+    textoPeriodo = meses[inicio.getMonth()] + ' ' + inicio.getFullYear();
+
+    // Fecha de vencimiento = día de pago del mes del período (o del siguiente)
+    let vencimiento = new Date(inicio.getFullYear(), inicio.getMonth(), Math.min(diaPago1, fin.getDate()));
+    // Si prefieres que el vencimiento sea al final del período + día de pago, se puede ajustar
+
+    fac.getRange('F5').setValue(vencimiento); // Fecha vencimiento
+  } else {
+    // Quincenal (simplificado)
+    const dia = fechaReferencia.getDate();
+    if (dia <= 15) {
+      inicio = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth(), 1);
+      fin = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth(), 15);
+      textoPeriodo = '1 al 15 de ' + (fechaReferencia.getMonth()+1) + '/' + fechaReferencia.getFullYear();
+    } else {
+      inicio = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth(), 16);
+      fin = new Date(fechaReferencia.getFullYear(), fechaReferencia.getMonth() + 1, 0);
+      textoPeriodo = '16 al ' + fin.getDate() + ' de ' + (fechaReferencia.getMonth()+1) + '/' + fechaReferencia.getFullYear();
+    }
+  }
+
+  // Escribir el período en C15
+  fac.getRange('C15').setValue(textoPeriodo);
+
+  // Formato de fecha de vencimiento
+  fac.getRange('F5').setNumberFormat('dd/mm/yyyy');
+
+  ui.alert('Período actualizado', 'Período: ' + textoPeriodo, ui.ButtonSet.OK);
+}
+
+
+/**
+ * FUNCIÓN AUTOMÁTICA NUEVA: Escanea clientes y crea el evento matutino en Google Calendar.
+ * Resuelve meses de 28, 29, 30 y 31 días de manera proactiva.
+ */
+function verificarFacturasYCrearEvento() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const cliSheet = ss.getSheetByName(SHEET_CLIENTES);
+  if (!cliSheet) return;
+
+  const data = cliSheet.getRange('A2:N100').getValues(); // Lee hasta la fila 100
+  const hoy = new Date();
+  
+  // Determinar la fecha de MAÑANA
+  const mañana = new Date(hoy);
+  mañana.setDate(hoy.getDate() + 1);
+  const diaMañana = mañana.getDate();
+  
+  // Determinar si MAÑANA es el último día del mes en curso
+  const diaSiguienteAMañana = new Date(mañana);
+  diaSiguienteAMañana.setDate(mañana.getDate() + 1);
+  const esMañanaFinDeMes = (diaSiguienteAMañana.getDate() === 1);
+
+  let clientesAPreparar = [];
+
+  for (let i = 0; i < data.length; i++) {
+    const nombre = data[i][1];       // Columna B: Nombre / Razón social
+    const diaPago1 = data[i][9];     // Columna J: Día fijo de pago 1
+    const diaPago2 = data[i][10];    // Columna K: Día fijo de pago 2
+    const estado = data[i][13];      // Columna N: Estado (ACTIVO/INACTIVO)
+
+    // REGLA DE SEGURIDAD: Ignorar si el nombre, las fechas o el estado están vacíos, o si no está ACTIVO
+    if (!nombre || estado !== 'ACTIVO' || (!diaPago1 && !diaPago2)) {
+      continue; 
+    }
+
+    const d1 = Number(diaPago1);
+    const d2 = diaPago2 ? Number(diaPago2) : null;
+    let calificaCliente = false;
+
+    // Caso A: Si mañana es un día regular del mes, verificamos coincidencia exacta
+    if (d1 === diaMañana || (d2 && d2 === diaMañana)) {
+      calificaCliente = true;
+    }
+    // Caso B: Si mañana es fin de mes corto (ej: 28/29 de Feb o 30 de Abr), absorbe los días inexistentes (29, 30, 31)
+    else if (esMañanaFinDeMes) {
+      if ((d1 >= diaMañana) || (d2 && d2 >= diaMañana)) {
+        calificaCliente = true;
+      }
+    }
+
+    if (calificaCliente) {
+      clientesAPreparar.push("- " + nombre);
+    }
+  }
+
+  // Si se encontraron clientes activos para mañana, se genera el evento único en tu calendario
+  if (clientesAPreparar.length > 0) {
+    const calendario = CalendarApp.getDefaultCalendar();
+    
+    // Configurar el evento para HOY a las 8:00 AM (Un día antes del pago del cliente)
+    const fechaEventoInicio = new Date(hoy);
+    fechaEventoInicio.setHours(8, 0, 0, 0);
+    
+    const fechaEventoFin = new Date(hoy);
+    fechaEventoFin.setHours(8, 30, 0, 0);
+
+    const titulo = "Facturas a enviar ahora";
+    const descripcion = "Los siguientes clientes tienen programado su pago mañana. Genera y despacha sus facturas hoy:\n\n" + clientesAPreparar.join("\n");
+
+    calendario.createEvent(titulo, fechaEventoInicio, fechaEventoFin, {
+      description: descripcion
+    });
+  }
+}
