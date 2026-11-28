@@ -21,6 +21,26 @@
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
+
+    window.addEventListener('message', async function(event) {
+      if (event.data && event.data.accion === 'COMPARTIR_ARCHIVO') {
+        const { file, title, text } = event.data;
+        try {
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: title, text: text });
+          } else {
+            const url = URL.createObjectURL(file);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = file.name;
+            a.click();
+          }
+        } catch (err) {
+          console.log('Compartir cancelado o error:', err);
+        }
+      }
+    });
   </script>
+
 </body>
 </html>
