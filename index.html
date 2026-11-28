@@ -16,31 +16,67 @@
   </style>
 </head>
 <body>
-  <iframe src="https://script.google.com/macros/s/AKfycbw46Jpg7KSKLsZy-QBlK61XgML6HvYNOIoCs6Z0BbpZ5BgRmn10zgBbQ1S6gLHW3ame/exec"></iframe>
+  <iframe src="https://script.google.com/macros/s/AKfycbw46Jpg7KSKLsZy-QBlK61XgML6HvYNOIoCs6Z0BbpZ5BgRmn10zgBbQ1S6gLHW3ame/exec" allow="clipboard-write; web-share"></iframe>
+
+  <!-- Barra emergente nativa para abrir WhatsApp con toque directo -->
+  <div id="modalShare" style="display:none; position:fixed; bottom:0; left:0; width:100%; background:#ffffff; padding:20px; box-shadow:0 -4px 20px rgba(0,0,0,0.25); border-radius:20px 20px 0 0; z-index:9999; text-align:center; box-sizing:border-box; font-family:sans-serif;">
+    <p id="shareTitulo" style="margin:0 0 14px; font-weight:700; color:#1e293b; font-size:16px;">Archivo listo para enviar</p>
+    <button id="btnEjecutarShare" style="width:100%; max-width:420px; padding:15px; background:#25D366; color:white; border:none; border-radius:12px; font-size:16px; font-weight:700; cursor:pointer;">
+      Abrir WhatsApp ahora
+    </button>
+    <br>
+    <button onclick="document.getElementById('modalShare').style.display='none'" style="margin-top:10px; background:none; border:none; color:#64748b; font-size:14px; cursor:pointer;">
+      Cerrar
+    </button>
+  </div>
+
   <script>
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
 
-    window.addEventListener('message', async function(event) {
-      if (event.data && event.data.accion === 'COMPARTIR_ARCHIVO') {
-        const { file, title, text } = event.data;
-        try {
-          if (navigator.canShare && navigator.canShare({ files: [file] })) {
-            await navigator.share({ files: [file], title: title, text: text });
-          } else {
-            const url = URL.createObjectURL(file);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = file.name;
-            a.click();
-          }
-        } catch (err) {
-          console.log('Compartir cancelado o error:', err);
+    let archivoParaCompartir = null;
+    let metaCompartir = { title: '', text: '' };
+
+    function convertirBase64AFile(base64, mime, nombre) {
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes.set([bin.charCodeAt(i)], i);
+      return new File([new Blob([bytes], { type: mime })], nombre, { type: mime });
+    }
+
+    window.addEventListener('message', function(event) {
+      if (event.data && event.data.accion === 'PREPARAR_WHATSAPP') {
+        const d = event.data;
+        archivoParaCompartir = convertirBase64AFile(d.base64, d.mime, d.name);
+        metaCompartir = { title: d.title, text: d.text };
+        document.getElementById('shareTitulo').innerText = 'Listo: ' + d.name;
+        document.getElementById('modalShare').style.display = 'block';
+      }
+    });
+
+    document.getElementById('btnEjecutarShare').addEventListener('click', async function() {
+      if (!archivoParaCompartir) return;
+      document.getElementById('modalShare').style.display = 'none';
+      try {
+        if (navigator.canShare && navigator.canShare({ files: [archivoParaCompartir] })) {
+          await navigator.share({
+            files: [archivoParaCompartir],
+            title: metaCompartir.title,
+            text: metaCompartir.text
+          });
+        } else {
+          const url = URL.createObjectURL(archivoParaCompartir);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = archivoParaCompartir.name;
+          a.click();
         }
+      } catch (err) {
+        console.log('Compartir cancelado:', err);
       }
     });
   </script>
-
 </body>
+
 </html>
