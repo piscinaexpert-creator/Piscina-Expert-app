@@ -1,0 +1,16 @@
+{
+  "name": "Piscina Expert",
+  "short_name": "Piscina Expert",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f4c81",
+  "theme_color": "#0f4c81",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/piscinaexpert-creator/logotipo-pX/refs/heads/main/Picsart_26-10-30_19-46-35-751.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}
