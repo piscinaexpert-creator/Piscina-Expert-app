@@ -3,8 +3,8 @@
   "short_name": "Piscina Expert",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#0f4c81",
-  "theme_color": "#0f4c81",
+  "background_color": "#17232c",
+  "theme_color": "#17232c",
   "icons": [
     {
       "src": "https://raw.githubusercontent.com/piscinaexpert-creator/Piscina-Expert-app/refs/heads/main/Logo%20de%20perfilwsp.jpg",
